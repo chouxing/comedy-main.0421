@@ -1,0 +1,54 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: kids_vision_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: kids_vision
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "55432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d kids_vision"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: ./backend
+    container_name: kids_vision_backend
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql+psycopg://postgres:postgres@postgres:5432/kids_vision
+      DETECTOR_BACKEND: yolo
+      YOLO_MODEL_PATH: yolo11n.pt
+      YOLO_TRACKER: bytetrack.yaml
+      YOLO_CONFIDENCE: 0.30
+      YOLO_IOU: 0.50
+      YOLO_IMGSZ: 960
+      FRAME_STRIDE: 8
+      MIN_TRACK_SAMPLES: 10
+      SNAPSHOT_INTERVAL_SEC: 0.5
+      SNAPSHOT_EXPAND_X: 0.30
+      SNAPSHOT_EXPAND_TOP: 0.45
+      SNAPSHOT_EXPAND_BOTTOM: 0.25
+      SNAPSHOT_MAX_SIZE: 320
+      REID_MATCH_THRESHOLD: 0.82
+      INTERACTION_DISTANCE_PX: 140
+      DEFAULT_FOCUS_SPEED_PX_S: 55
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./backend/app:/app/app
+      - ./backend/storage:/app/storage
+      - ./:/workspace
+
+volumes:
+  pg_data:
