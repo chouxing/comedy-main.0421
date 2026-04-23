@@ -4,7 +4,8 @@ from pydantic import BaseModel, Field
 
 
 class IngestRequest(BaseModel):
-    video_path: str = Field(..., description="Video absolute/relative path")
+    video_path: str | None = Field(default=None, description="Single video absolute/relative path")
+    video_paths: list[str] = Field(default_factory=list, description="Multiple video absolute/relative paths")
     capture_date: date | None = Field(default=None, description="If omitted use current date")
     detector_backend: str | None = Field(default=None, description="yolo (ByteTrack) or hog")
     frame_stride: int | None = Field(default=None, ge=1, le=120)
@@ -25,6 +26,18 @@ class IngestResponse(BaseModel):
     highlights_generated: int = 0
     highlight_results: list[dict] = Field(default_factory=list)
     highlight_errors: list[dict] = Field(default_factory=list)
+    reid_debug: list[dict] = Field(default_factory=list)
+
+
+class IngestBatchResponse(BaseModel):
+    capture_date: date
+    video_count: int
+    children_created: int
+    observations: int
+    scores_updated: int
+    highlights_generated: int
+    highlight_errors: list[dict] = Field(default_factory=list)
+    results: list[IngestResponse] = Field(default_factory=list)
 
 
 class HighlightGenerateRequest(BaseModel):
@@ -77,6 +90,23 @@ class ChildSummary(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+class ChildMergeActionOut(BaseModel):
+    kept_child_id: int
+    kept_child_code: str
+    merged_child_id: int
+    merged_child_code: str
+    similarity: float
+    moved_observations: int
+    moved_scores: int
+    moved_highlights: int
+
+
+class ReconcileChildrenOut(BaseModel):
+    merged_count: int
+    remaining_children: int
+    actions: list[ChildMergeActionOut] = Field(default_factory=list)
 
 
 class PhotoItem(BaseModel):

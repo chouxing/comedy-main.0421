@@ -22,6 +22,9 @@ def init_db() -> None:
     Base.metadata.create_all(bind=engine)
     with engine.begin() as conn:
         inspector = inspect(conn)
+        child_columns = {col["name"] for col in inspector.get_columns("children")}
+        if "embedding_bank" not in child_columns:
+            conn.execute(text("ALTER TABLE children ADD COLUMN embedding_bank JSON"))
         columns = {col["name"] for col in inspector.get_columns("observations")}
         if "pose_angles" not in columns:
             conn.execute(text("ALTER TABLE observations ADD COLUMN pose_angles JSON"))

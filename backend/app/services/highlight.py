@@ -93,6 +93,21 @@ def _clip_100(value: float) -> float:
     return float(max(0.0, min(100.0, value)))
 
 
+def _mean(values: list[float]) -> float:
+    return float(np.mean(values)) if values else 0.0
+
+
+def _pose_value(obs: Observation, key: str) -> float | None:
+    pose = obs.pose_angles or {}
+    value = pose.get(key)
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _build_interaction_lookup(rows: list[tuple[Observation, Video]]) -> dict[tuple[int, int, int], int]:
     frame_groups: dict[tuple[int, int], list[Observation]] = defaultdict(list)
     for obs, _ in rows:
@@ -113,15 +128,58 @@ def _build_interaction_lookup(rows: list[tuple[Observation, Video]]) -> dict[tup
     return interaction_lookup
 
 
+def _score_by_strategy(features: dict[str, float], strategy: str) -> float:
+    quality_gate = features["quality_gate"]
+    activity_score = features["activity_score"]
+    peak_motion_score = features["peak_motion_score"]
+    interaction_score = features["interaction_score"]
+    pose_change_score = features["pose_change_score"]
+    transition_score = features["transition_score"]
+    continuity_score = features["continuity_score"]
+    visibility_score = features["visibility_score"]
+
+    if strategy == "interaction":
+        return (
+            0.28 * quality_gate
+            + 0.36 * interaction_score
+            + 0.16 * pose_change_score
+            + 0.12 * transition_score
+            + 0.08 * peak_motion_score
+        )
+    if strategy == "activity":
+        return (
+            0.26 * quality_gate
+            + 0.22 * activity_score
+            + 0.24 * peak_motion_score
+            + 0.18 * pose_change_score
+            + 0.10 * continuity_score
+        )
+    if strategy == "transition":
+        return (
+            0.28 * quality_gate
+            + 0.34 * transition_score
+            + 0.18 * pose_change_score
+            + 0.10 * interaction_score
+            + 0.10 * visibility_score
+        )
+    return (
+        0.35 * quality_gate
+        + 0.18 * activity_score
+        + 0.17 * peak_motion_score
+        + 0.15 * interaction_score
+        + 0.15 * pose_change_score
+    )
+
+
 def _window_score(
     child_id: int,
     video: Video,
     window_obs: list[Observation],
     interaction_lookup: dict[tuple[int, int, int], int],
     duration_sec: float,
-) -> float:
+) -> tuple[float, dict[str, float | int | str]]:
     if not window_obs:
-        return 0.0
+        return 0.0, {}
 
     ordered = sorted(window_obs, key=lambda obs: obs.timestamp_sec)
     fps = float(video.fps if video.fps > 0 else 30.0)
@@ -131,13 +189,75 @@ def _window_score(
     observation_density = min(1.0, len(ordered) / max(1.0, duration_sec * max(1.0, fps / max(1, settings.frame_stride))))
     confidence = float(np.mean([obs.confidence for obs in ordered]))
 
-    centers = [_center(obs) for obs in ordered]
     speeds: list[float] = []
+    pose_change_hits = 0
+    pose_change_pairs = 0
+    direction_changes: list[float] = []
+    area_change_ratios: list[float] = []
+    event_peaks: list[tuple[float, float, str]] = []
+    previous_motion: np.ndarray | None = None
     for prev, curr in zip(ordered, ordered[1:]):
         dt = max(1e-3, curr.timestamp_sec - prev.timestamp_sec)
-        speeds.append(float(np.linalg.norm(_center(curr) - _center(prev)) / dt))
-    mean_speed = float(np.mean(speeds)) if speeds else 0.0
+        delta = _center(curr) - _center(prev)
+        speed = float(np.linalg.norm(delta) / dt)
+        speeds.append(speed)
+
+        if np.linalg.norm(delta) > 1e-6:
+            if previous_motion is not None and np.linalg.norm(previous_motion) > 1e-6:
+                cosine = float(
+                    np.clip(
+                        np.dot(previous_motion, delta)
+                        / max(1e-6, np.linalg.norm(previous_motion) * np.linalg.norm(delta)),
+                        -1.0,
+                        1.0,
+                    )
+                )
+                direction_changes.append(float(np.degrees(np.arccos(cosine))))
+            previous_motion = delta
+
+        prev_area = _area(prev)
+        curr_area = _area(curr)
+        area_change = abs(curr_area - prev_area) / max(prev_area, curr_area, 1.0)
+        area_change_ratios.append(area_change)
+
+        pose_delta = 0.0
+        pose_keys = set((prev.pose_angles or {}).keys()) & set((curr.pose_angles or {}).keys())
+        for key in pose_keys:
+            prev_value = _pose_value(prev, key)
+            curr_value = _pose_value(curr, key)
+            if prev_value is None or curr_value is None:
+                continue
+            pose_change_pairs += 1
+            diff = abs(curr_value - prev_value)
+            if diff >= settings.pose_angle_change_deg:
+                pose_change_hits += 1
+            pose_delta = max(pose_delta, diff)
+
+        interaction_hit = float(interaction_lookup.get((child_id, video.id, curr.frame_index), 0))
+        event_strength = (
+            0.34 * min(1.0, speed / 90.0)
+            + 0.28 * min(1.0, pose_delta / max(1.0, settings.pose_angle_change_deg * 1.5))
+            + 0.20 * interaction_hit
+            + 0.10 * min(1.0, area_change / max(1e-6, settings.focus_area_change_ratio))
+        )
+        if direction_changes:
+            event_strength += 0.08 * min(1.0, direction_changes[-1] / max(1.0, settings.focus_direction_change_deg))
+
+        event_kind = "motion_peak"
+        if interaction_hit >= 1.0 and event_strength >= 0.45:
+            event_kind = "interaction_peak"
+        elif pose_delta >= settings.pose_angle_change_deg:
+            event_kind = "pose_peak"
+        elif direction_changes and direction_changes[-1] >= settings.focus_direction_change_deg:
+            event_kind = "transition_peak"
+        event_peaks.append((event_strength, curr.timestamp_sec, event_kind))
+
+    mean_speed = _mean(speeds)
+    peak_speed = max(speeds) if speeds else 0.0
     activity_score = _clip_100((mean_speed / 70.0) * 100.0)
+    peak_motion_score = _clip_100((peak_speed / 110.0) * 100.0)
+    pose_change_ratio = pose_change_hits / max(1, pose_change_pairs)
+    pose_change_score = pose_change_ratio * 100.0
 
     interaction_ratio = float(
         np.mean([interaction_lookup.get((child_id, video.id, obs.frame_index), 0) for obs in ordered])
@@ -148,18 +268,102 @@ def _window_score(
     frame_indices = [obs.frame_index for obs in ordered]
     continuity = len(set(frame_indices)) / max(1, max(frame_indices) - min(frame_indices) + 1)
     continuity_score = continuity * 100.0
+    direction_change_ratio = (
+        float(np.mean(np.array(direction_changes) >= settings.focus_direction_change_deg))
+        if direction_changes
+        else 0.0
+    )
+    direction_change_score = direction_change_ratio * 100.0
+    mean_area_change_ratio = _mean(area_change_ratios)
+    transition_score = _clip_100(
+        100.0
+        * (
+            0.55 * min(1.0, mean_area_change_ratio / max(1e-6, settings.focus_area_change_ratio))
+            + 0.45 * direction_change_ratio
+        )
+    )
 
     mean_area = float(np.mean(areas)) if areas else 1.0
     visibility_score = _clip_100(
         100.0 * (0.40 * coverage_ratio + 0.25 * observation_density + 0.20 * confidence + 0.15 * min(1.0, mean_area / 30000.0))
     )
-
-    return (
-        0.35 * visibility_score
-        + 0.30 * activity_score
+    quality_gate = 0.60 * visibility_score + 0.40 * continuity_score
+    excitement_score = (
+        0.20 * activity_score
+        + 0.20 * peak_motion_score
+        + 0.24 * pose_change_score
         + 0.20 * interaction_score
-        + 0.15 * continuity_score
+        + 0.16 * transition_score
     )
+    feature_scores = {
+        "visibility_score": visibility_score,
+        "continuity_score": continuity_score,
+        "activity_score": activity_score,
+        "peak_motion_score": peak_motion_score,
+        "interaction_score": interaction_score,
+        "pose_change_score": pose_change_score,
+        "transition_score": transition_score,
+        "quality_gate": quality_gate,
+        "excitement_score": excitement_score,
+    }
+    strategy_scores = {
+        "interaction": _score_by_strategy(feature_scores, "interaction"),
+        "activity": _score_by_strategy(feature_scores, "activity"),
+        "transition": _score_by_strategy(feature_scores, "transition"),
+        "balanced": _score_by_strategy(feature_scores, "balanced"),
+    }
+    strategy_name = max(strategy_scores, key=strategy_scores.get)
+    strategy_score = strategy_scores[strategy_name]
+    score = 0.80 * strategy_score + 0.20 * excitement_score
+
+    dominant_scores = {
+        "interaction_peak": interaction_score,
+        "pose_peak": pose_change_score,
+        "motion_peak": peak_motion_score,
+        "transition_peak": transition_score,
+    }
+    event_label = max(dominant_scores, key=dominant_scores.get)
+    strategy_event_label = {
+        "interaction": "interaction_peak",
+        "activity": "motion_peak",
+        "transition": "transition_peak",
+        "balanced": event_label,
+    }.get(strategy_name, event_label)
+    event_peak_sec = ordered[0].timestamp_sec + min(span / 2.0, duration_sec / 2.0)
+    if event_peaks:
+        matching_peaks = [item for item in event_peaks if item[2] == strategy_event_label]
+        chosen_peak_pool = matching_peaks or event_peaks
+        _, event_peak_sec, peak_kind = max(chosen_peak_pool, key=lambda item: item[0])
+        if dominant_scores.get(peak_kind, 0.0) >= dominant_scores.get(event_label, 0.0) * 0.8:
+            event_label = peak_kind
+
+    return score, {
+        "window_observations": len(ordered),
+        "coverage_ratio": round(coverage_ratio, 3),
+        "observation_density": round(observation_density, 3),
+        "visibility_score": round(visibility_score, 2),
+        "continuity_score": round(continuity_score, 2),
+        "activity_score": round(activity_score, 2),
+        "peak_motion_score": round(peak_motion_score, 2),
+        "interaction_score": round(interaction_score, 2),
+        "pose_change_score": round(pose_change_score, 2),
+        "transition_score": round(transition_score, 2),
+        "quality_gate": round(quality_gate, 2),
+        "excitement_score": round(excitement_score, 2),
+        "strategy_name": strategy_name,
+        "strategy_score": round(strategy_score, 2),
+        "strategy_interaction_score": round(strategy_scores["interaction"], 2),
+        "strategy_activity_score": round(strategy_scores["activity"], 2),
+        "strategy_transition_score": round(strategy_scores["transition"], 2),
+        "strategy_balanced_score": round(strategy_scores["balanced"], 2),
+        "event_peak_sec": round(event_peak_sec, 3),
+        "event_label": event_label,
+        "selection_reason": "highest_multi_strategy_highlight_score",
+        "mean_speed_px_s": round(mean_speed, 3),
+        "peak_speed_px_s": round(peak_speed, 3),
+        "pose_change_ratio": round(pose_change_ratio, 3),
+        "direction_change_ratio": round(direction_change_ratio, 3),
+    }
 
 
 def _select_best_candidate(
@@ -187,15 +391,16 @@ def _select_best_candidate(
         while start <= max_ts:
             end = start + duration_sec
             window_obs = [obs for obs in ordered if start <= obs.timestamp_sec < end]
-            score = _window_score(child.id, video, window_obs, interaction_lookup, duration_sec)
+            score, evidence = _window_score(child.id, video, window_obs, interaction_lookup, duration_sec)
             if window_obs:
-                evidence = {
-                    "window_observations": len(window_obs),
-                    "window_start_sec": round(start, 3),
-                    "window_end_sec": round(end, 3),
-                    "selection_reason": "highest_highlight_score",
-                }
-                candidate = _Candidate(video=video, start_sec=start, end_sec=end, score=score, evidence=evidence)
+                event_peak_sec = float(evidence.get("event_peak_sec", start + (duration_sec / 2.0)))
+                adjusted_start = max(0.0, min(event_peak_sec - duration_sec * 0.35, max(0.0, max_ts - duration_sec)))
+                adjusted_end = adjusted_start + duration_sec
+                evidence["window_start_sec"] = round(start, 3)
+                evidence["window_end_sec"] = round(end, 3)
+                evidence["clip_start_sec"] = round(adjusted_start, 3)
+                evidence["clip_end_sec"] = round(adjusted_end, 3)
+                candidate = _Candidate(video=video, start_sec=adjusted_start, end_sec=adjusted_end, score=score, evidence=evidence)
                 if best is None or candidate.score > best.score:
                     best = candidate
             start += step_sec
@@ -209,6 +414,9 @@ def _draw_overlay(
     frame: np.ndarray,
     overlays: list[Observation],
     child_code: str,
+    strategy_name: str,
+    event_label: str,
+    highlight_score: float,
 ) -> None:
     for obs in overlays:
         x1, y1, x2, y2 = map(int, [obs.bbox_x1, obs.bbox_y1, obs.bbox_x2, obs.bbox_y2])
@@ -224,6 +432,17 @@ def _draw_overlay(
             2,
             cv2.LINE_AA,
         )
+    banner = f"{child_code} | {strategy_name} | {event_label} | {highlight_score:.1f}"
+    cv2.putText(
+        frame,
+        banner,
+        (16, 28),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.7,
+        (255, 255, 255),
+        2,
+        cv2.LINE_AA,
+    )
 
 
 def _render_highlight(
@@ -278,7 +497,14 @@ def _render_highlight(
             if not ok:
                 break
             if with_overlay:
-                _draw_overlay(frame, overlays_by_frame.get(frame_idx, []), child.code)
+                _draw_overlay(
+                    frame,
+                    overlays_by_frame.get(frame_idx, []),
+                    child.code,
+                    str(candidate.evidence.get("strategy_name", "balanced")),
+                    str(candidate.evidence.get("event_label", "highlight")),
+                    candidate.score,
+                )
             writer.write(frame)
             frame_idx += 1
     finally:

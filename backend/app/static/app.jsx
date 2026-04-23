@@ -121,6 +121,102 @@ function formatDecimal(value) {
   return Number(value).toFixed(3);
 }
 
+function buildPreviewItems(result) {
+  if (!result) return [];
+
+  const items = [];
+
+  if (result.output_video_url) {
+    items.push({
+      key: "annotated-main",
+      label: "\u6a19\u8a3b\u5f71\u7247",
+      url: result.output_video_url,
+    });
+  }
+
+  for (const item of result.results || []) {
+    if (item.output_video_url) {
+      items.push({
+        key: `annotated-${item.video_id}`,
+        label: `\u5f71\u7247 ${item.video_id} \u6a19\u8a3b\u7248`,
+        url: item.output_video_url,
+      });
+    }
+  }
+
+  for (const item of result.highlight_results || []) {
+    if (item.output_video_url) {
+      items.push({
+        key: `highlight-${item.child_code}-${item.video_id}`,
+        label: `${item.child_code} \u7cbe\u5f69\u7247\u6bb5`,
+        url: item.output_video_url,
+      });
+    }
+  }
+
+  return items;
+}
+
+function buildIngestSummary(result) {
+  if (!result) return [];
+
+  const isBatch = Number(result.video_count || 0) > 1;
+
+  return [
+    {
+      key: "videos",
+      label: isBatch ? "\u6279\u6b21\u5f71\u7247\u6578" : "\u8655\u7406\u5f71\u7247",
+      value: isBatch ? Number(result.video_count || 0) : "\u55ae\u6b21\u5206\u6790",
+    },
+    {
+      key: "children",
+      label: "\u65b0\u589e\u5b69\u7ae5",
+      value: Number(result.children_created || 0),
+    },
+    {
+      key: "track",
+      label: "\u5e73\u5747 Track Quality",
+      value: formatDecimal(result.avg_track_quality),
+    },
+    {
+      key: "identity",
+      label: "\u5e73\u5747 Identity Confidence",
+      value: formatDecimal(result.avg_identity_confidence),
+    },
+    {
+      key: "highlights",
+      label: "\u81ea\u52d5\u751f\u6210\u7cbe\u5f69\u7247\u6bb5",
+      value: Number(result.highlights_generated || 0),
+    },
+  ];
+}
+
+function buildIngestQuickLinks(result) {
+  if (!result) return [];
+
+  const links = [];
+
+  if (result.output_video_url) {
+    links.push({
+      key: "annotated-main-link",
+      label: "\u958b\u555f\u6a19\u8a3b\u5f71\u7247",
+      url: result.output_video_url,
+    });
+  }
+
+  for (const item of result.highlight_results || []) {
+    if (item.output_video_url) {
+      links.push({
+        key: `highlight-link-${item.child_code}-${item.video_id}`,
+        label: `${item.child_code} \u7cbe\u5f69\u7247\u6bb5`,
+        url: item.output_video_url,
+      });
+    }
+  }
+
+  return links;
+}
+
 function EvidencePanel({ score }) {
   const evidence = score?.evidence || {};
   const items = [
@@ -174,6 +270,7 @@ function App() {
     startedAt: null,
     result: null,
   });
+  const [ingestPreviewUrl, setIngestPreviewUrl] = useState("");
   const [queryState, setQueryState] = useState({
     title: "\u5c1a\u672a\u9078\u64c7\u5b69\u7ae5",
     score: null,
@@ -209,6 +306,9 @@ function App() {
       s.activity || 0,
     ).toFixed(1)} | \u9069\u61c9 ${Number(s.adaptability || 0).toFixed(1)}`;
   }, [queryState.score]);
+  const ingestPreviewItems = useMemo(() => buildPreviewItems(ingestState.result), [ingestState.result]);
+  const ingestSummaryItems = useMemo(() => buildIngestSummary(ingestState.result), [ingestState.result]);
+  const ingestQuickLinks = useMemo(() => buildIngestQuickLinks(ingestState.result), [ingestState.result]);
 
   async function refreshChildren() {
     try {
@@ -224,6 +324,32 @@ function App() {
     }
   }
 
+  async function reconcileChildren() {
+    setIngestState((prev) => ({
+      ...prev,
+      status: "running",
+      message: "\u6b63\u5728\u91cd\u65b0\u6574\u4f75 ID \u4ee3\u78bc...",
+    }));
+    try {
+      const result = await api("/api/children/reconcile", { method: "POST" });
+      await refreshChildren();
+      setIngestState((prev) => ({
+        ...prev,
+        status: "done",
+        message:
+          result.merged_count > 0
+            ? `\u5df2\u5b8c\u6210 ID \u6574\u4f75\uff0c\u5171\u5408\u4f75 ${result.merged_count} \u7d44\uff0c\u76ee\u524d\u5269\u9918 ${result.remaining_children} \u4f4d\u5b69\u7ae5\u3002`
+            : `\u5df2\u6aa2\u67e5 ID \u4ee3\u78bc\uff0c\u672a\u627e\u5230\u53ef\u5408\u4f75\u7684\u5c0d\u8c61\uff0c\u76ee\u524d\u5171 ${result.remaining_children} \u4f4d\u5b69\u7ae5\u3002`,
+      }));
+    } catch (err) {
+      setIngestState((prev) => ({
+        ...prev,
+        status: "error",
+        message: `\u91cd\u65b0\u6574\u4f75 ID \u5931\u6557\uff1a${err.message}`,
+      }));
+    }
+  }
+
   async function refreshMethodSummary() {
     try {
       const summary = await api("/api/system/method");
@@ -235,6 +361,7 @@ function App() {
 
   async function submitIngest(e) {
     e.preventDefault();
+    setIngestPreviewUrl("");
     setIngestState({
       status: "running",
       message: "\u5f71\u7247\u5206\u6790\u5df2\u958b\u59cb...",
@@ -242,8 +369,13 @@ function App() {
       result: null,
     });
     try {
+      const videoPaths = ingestForm.videoPath
+        .split(/\r?\n/)
+        .map((item) => item.trim())
+        .filter(Boolean);
       const payload = {
-        video_path: ingestForm.videoPath.trim(),
+        video_path: videoPaths.length === 1 ? videoPaths[0] : null,
+        video_paths: videoPaths,
         capture_date: ingestForm.captureDate,
         detector_backend: ingestForm.detectorBackend,
         frame_stride: Number(ingestForm.frameStride),
@@ -254,14 +386,20 @@ function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
+      const previews = buildPreviewItems(result);
+      setIngestPreviewUrl(previews[0]?.url || "");
       setIngestState({
         status: "done",
-        message: "\u5f71\u7247\u5206\u6790\u5b8c\u6210\u3002",
+        message:
+          result.video_count && result.video_count > 1
+            ? `\u6279\u6b21\u5f71\u7247\u5206\u6790\u5b8c\u6210\uff0c\u5171 ${result.video_count} \u652f\u5f71\u7247\u3002`
+            : "\u5f71\u7247\u5206\u6790\u5b8c\u6210\u3002",
         startedAt: null,
         result,
       });
       await refreshChildren();
     } catch (err) {
+      setIngestPreviewUrl("");
       setIngestState({
         status: "error",
         message: `\u5f71\u7247\u5206\u6790\u5931\u6557\uff1a${err.message}`,
@@ -273,6 +411,10 @@ function App() {
 
   async function submitQuery(e) {
     e.preventDefault();
+    await runChildQuery(queryForm.childCode, queryForm.queryDate);
+  }
+
+  async function runChildQuery(childCode, queryDate) {
     setQueryState({
       title: "\u8f09\u5165\u4e2d...",
       score: null,
@@ -282,13 +424,13 @@ function App() {
       error: "",
     });
     try {
-      const code = queryForm.childCode.trim().toUpperCase();
+      const code = childCode.trim().toUpperCase();
       const child = await api(`/api/children/by-code/${code}`);
       const [scoreResult, classAverageResult, photosResult, highlightResult] = await Promise.allSettled([
-        api(`/api/children/${child.id}/scores?score_date=${queryForm.queryDate}`),
-        api(`/api/scores/class-average?score_date=${queryForm.queryDate}`),
-        api(`/api/children/${child.id}/photos?score_date=${queryForm.queryDate}`),
-        api(`/api/children/${child.id}/highlight?score_date=${queryForm.queryDate}`),
+        api(`/api/children/${child.id}/scores?score_date=${queryDate}`),
+        api(`/api/scores/class-average?score_date=${queryDate}`),
+        api(`/api/children/${child.id}/photos?score_date=${queryDate}`),
+        api(`/api/children/${child.id}/highlight?score_date=${queryDate}`),
       ]);
 
       if (scoreResult.status !== "fulfilled") {
@@ -325,6 +467,11 @@ function App() {
         error: err.message,
       });
     }
+  }
+
+  async function selectChildCode(code) {
+    setQueryForm((prev) => ({ ...prev, childCode: code }));
+    await runChildQuery(code, queryForm.queryDate);
   }
 
   return (
@@ -400,14 +547,29 @@ function App() {
 
       <div className="layout">
         <section className="card">
-          <h2>{"\u5f71\u7247\u5206\u6790"}</h2>
-          <p className="sub">{"\u9810\u8a2d\u4f7f\u7528 YOLO + ByteTrack\u3002\u8acb\u5c07\u6e2c\u8a66\u5f71\u7247\u653e\u5728\u6839\u76ee\u9304 input_videos\uff0c\u8f38\u51fa\u7d50\u679c\u6703\u653e\u5728 output_videos\u3002"}</p>
+          <div className="head-row">
+            <div>
+              <h2>{"\u5f71\u7247\u5206\u6790"}</h2>
+              <p className="sub">{"\u9810\u8a2d\u4f7f\u7528 YOLO + ByteTrack\u3002\u8acb\u5c07\u6e2c\u8a66\u5f71\u7247\u653e\u5728\u6839\u76ee\u9304 input_videos\uff0c\u8f38\u51fa\u7d50\u679c\u6703\u653e\u5728 output_videos\u3002"}</p>
+            </div>
+            <span className={ingestState.status === "error" ? "pill pill-error" : ingestState.status === "running" ? "pill pill-running" : "pill"}>
+              {ingestState.status === "running"
+                ? "\u5206\u6790\u4e2d"
+                : ingestState.status === "done"
+                  ? "\u5df2\u5b8c\u6210"
+                  : ingestState.status === "error"
+                    ? "\u767c\u751f\u932f\u8aa4"
+                    : "\u5f85\u57f7\u884c"}
+            </span>
+          </div>
           <form className="form-grid" onSubmit={submitIngest}>
             <label className="field">
-              {"\u5f71\u7247\u8def\u5f91"}
-              <input
+              {"\u5f71\u7247\u8def\u5f91\uff08\u53ef\u591a\u884c\uff09"}
+              <textarea
                 value={ingestForm.videoPath}
                 onChange={(e) => setIngestForm((p) => ({ ...p, videoPath: e.target.value }))}
+                rows={4}
+                placeholder={"input_videos/2026-03-23.mp4\ninput_videos/2026-03-24.mp4"}
                 required
               />
             </label>
@@ -467,48 +629,88 @@ function App() {
             }
           >
             {ingestState.message}
-            {ingestState.result ? `\n${JSON.stringify(ingestState.result, null, 2)}` : ""}
           </div>
-          {ingestState.result ? (
-            <div className="evidence-grid compact-grid">
-              <div className="metric-card">
-                <div className="metric-label">{"\u5e73\u5747 Track Quality"}</div>
-                <div className="metric-value">{formatDecimal(ingestState.result.avg_track_quality)}</div>
+          {ingestSummaryItems.length ? (
+            <div className="result-section">
+              <div className="section-heading">
+                <h3>{"\u6279\u6b21\u6458\u8981"}</h3>
+                <span className="section-note">{`\u9810\u89bd\u9805\u76ee ${ingestPreviewItems.length} \u500b`}</span>
               </div>
-              <div className="metric-card">
-                <div className="metric-label">{"\u5e73\u5747 Identity Confidence"}</div>
-                <div className="metric-value">{formatDecimal(ingestState.result.avg_identity_confidence)}</div>
-              </div>
-              <div className="metric-card">
-                <div className="metric-label">{"\u81ea\u52d5\u751f\u6210\u7cbe\u5f69\u7247\u6bb5"}</div>
-                <div className="metric-value">{Number(ingestState.result.highlights_generated || 0)}</div>
+              <div className="summary-grid">
+                {ingestSummaryItems.map((item) => (
+                  <div className="metric-card" key={item.key}>
+                    <div className="metric-label">{item.label}</div>
+                    <div className="metric-value">{item.value}</div>
+                  </div>
+                ))}
               </div>
             </div>
           ) : null}
-          {ingestState.result?.output_video_url ? (
-            <a className="btn btn-ghost result-link" href={ingestState.result.output_video_url} target="_blank" rel="noreferrer">
-              {"\u958b\u555f\u6a19\u8a3b\u5f71\u7247"}
-            </a>
-          ) : null}
-          {ingestState.result?.highlight_results?.length ? (
-            <div className="chip-wrap">
-              {ingestState.result.highlight_results.map((item) =>
-                item.output_video_url ? (
-                  <a key={`${item.child_code}-${item.video_id}`} className="chip" href={item.output_video_url} target="_blank" rel="noreferrer">
-                    {`${item.child_code} 10s highlight`}
+          {ingestQuickLinks.length ? (
+            <div className="result-section">
+              <div className="section-heading">
+                <h3>{"\u5feb\u901f\u9023\u7d50"}</h3>
+              </div>
+              <div className="chip-wrap">
+                {ingestQuickLinks.map((item) => (
+                  <a key={item.key} className="chip chip-link" href={item.url} target="_blank" rel="noreferrer">
+                    {item.label}
                   </a>
-                ) : null,
-              )}
+                ))}
+              </div>
             </div>
+          ) : null}
+          {ingestPreviewItems.length ? (
+            <div className="result-section">
+              <div className="section-heading">
+                <h3>{"\u9810\u89bd\u5207\u63db"}</h3>
+                <span className="section-note">{"\u76f4\u63a5\u5728\u9801\u9762\u5167\u5207\u63db\u6a19\u8a3b\u5f71\u7247\u8207\u7cbe\u5f69\u7247\u6bb5"}</span>
+              </div>
+              <div className="chip-wrap">
+                {ingestPreviewItems.map((item) => (
+                  <button
+                    key={item.key}
+                    type="button"
+                    className={ingestPreviewUrl === item.url ? "chip chip-button chip-active" : "chip chip-button"}
+                    onClick={() => setIngestPreviewUrl(item.url)}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : null}
+          {ingestPreviewUrl ? (
+            <div className="result-section preview-stack">
+              <div className="section-heading">
+                <h3>{"\u5206\u6790\u7d50\u679c\u9810\u89bd"}</h3>
+              </div>
+              <video
+                controls
+                className="result-preview"
+                src={ingestPreviewUrl}
+              />
+            </div>
+          ) : null}
+          {ingestState.result ? (
+            <details className="status-details">
+              <summary>{"\u67e5\u770b\u539f\u59cb\u56de\u50b3\u8cc7\u6599"}</summary>
+              <pre>{JSON.stringify(ingestState.result, null, 2)}</pre>
+            </details>
           ) : null}
         </section>
 
         <section className="card">
           <div className="head-row">
             <h2>{"\u5b69\u7ae5\u67e5\u8a62"}</h2>
-            <button type="button" className="btn btn-ghost" onClick={refreshChildren}>
-              {"\u91cd\u65b0\u6574\u7406\u4ee3\u78bc"}
-            </button>
+            <div className="inline-actions">
+              <button type="button" className="btn btn-ghost" onClick={refreshChildren}>
+                {"\u91cd\u65b0\u8f09\u5165\u4ee3\u78bc"}
+              </button>
+              <button type="button" className="btn btn-ghost" onClick={reconcileChildren}>
+                {"\u91cd\u65b0\u6574\u4f75 ID"}
+              </button>
+            </div>
           </div>
           <form className="form-grid" onSubmit={submitQuery}>
             <label className="field">
@@ -539,9 +741,14 @@ function App() {
               <span className="chip">{"\u76ee\u524d\u5c1a\u7121\u5b69\u7ae5\u4ee3\u78bc"}</span>
             ) : (
               children.map((child) => (
-                <span key={child.id} className="chip">
+                <button
+                  key={child.id}
+                  type="button"
+                  className={queryForm.childCode.trim().toUpperCase() === child.code ? "chip chip-button chip-active" : "chip chip-button"}
+                  onClick={() => selectChildCode(child.code)}
+                >
                   {child.code} (ID {child.id})
-                </span>
+                </button>
               ))
             )}
           </div>

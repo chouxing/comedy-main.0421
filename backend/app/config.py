@@ -40,6 +40,8 @@ class Settings(BaseSettings):
     reid_match_threshold: float = 0.82
     reid_margin_scale: float = 0.12
     reid_new_child_base_confidence: float = 0.55
+    reid_quality_threshold_bonus: float = 0.06
+    reid_prototype_blend: float = 0.28
     interaction_distance_px: float = 140.0
     pose_angle_change_deg: float = 15.0
     pose_focus_torso_delta_deg: float = 12.0

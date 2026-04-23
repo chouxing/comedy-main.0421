@@ -43,6 +43,7 @@ class IngestResult:
     highlights_generated: int = 0
     highlight_results: list[dict[str, Any]] | None = None
     highlight_errors: list[dict[str, str]] | None = None
+    reid_debug: list[dict[str, Any]] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -59,6 +60,31 @@ class IngestResult:
             "highlights_generated": self.highlights_generated,
             "highlight_results": self.highlight_results or [],
             "highlight_errors": self.highlight_errors or [],
+            "reid_debug": self.reid_debug or [],
+        }
+
+
+@dataclass
+class IngestBatchResult:
+    capture_date: date
+    video_count: int
+    children_created: int
+    observations: int
+    scores_updated: int
+    highlights_generated: int
+    highlight_errors: list[dict[str, str]]
+    results: list[IngestResult]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "capture_date": self.capture_date,
+            "video_count": self.video_count,
+            "children_created": self.children_created,
+            "observations": self.observations,
+            "scores_updated": self.scores_updated,
+            "highlights_generated": self.highlights_generated,
+            "highlight_errors": self.highlight_errors,
+            "results": [item.to_dict() for item in self.results],
         }
 
 
@@ -270,11 +296,19 @@ def _discard_snapshot(snapshot_path: str | None) -> None:
 
 
 def _create_child(db: Session, embedding: np.ndarray) -> Child:
-    child = Child(code="PENDING", embedding=embedding.tolist())
+    embedding_list = embedding.tolist()
+    child = Child(code="PENDING", embedding=embedding_list, embedding_bank=[embedding_list])
     db.add(child)
     db.flush()
     child.code = f"C{child.id:04d}"
     return child
+
+
+def _build_reid_state(db: Session) -> tuple[ReIDRegistry, dict[int, Child]]:
+    registry = ReIDRegistry(threshold=settings.reid_match_threshold)
+    existing_children = db.query(Child).all()
+    registry.load((child.id, child.embedding, child.embedding_bank) for child in existing_children)
+    return registry, {child.id: child for child in existing_children}
 
 
 def _build_video_writer(path: Path, fps: float, size: tuple[int, int]) -> tuple[cv2.VideoWriter, Path]:
@@ -673,11 +707,11 @@ def _persist_tracks(
     db: Session,
     tracks: list[TrackState],
     video_id: int,
-) -> tuple[int, int, dict[int, str], dict[int, float], float, float]:
-    registry = ReIDRegistry(threshold=settings.reid_match_threshold)
-    existing_children = db.query(Child).all()
-    registry.load((child.id, child.embedding) for child in existing_children)
-    child_cache: dict[int, Child] = {child.id: child for child in existing_children}
+    registry: ReIDRegistry | None = None,
+    child_cache: dict[int, Child] | None = None,
+) -> tuple[int, int, dict[int, str], dict[int, float], float, float, list[dict[str, Any]]]:
+    if registry is None or child_cache is None:
+        registry, child_cache = _build_reid_state(db)
 
     children_created = 0
     observations_written = 0
@@ -686,13 +720,15 @@ def _persist_tracks(
     snapshot_counts: dict[int, int] = {}
     track_qualities: list[float] = []
     assignment_confidences: list[float] = []
+    reid_debug: list[dict[str, Any]] = []
 
     for track in tracks:
         emb = track.embedding()
+        representative_embeddings = track.representative_embeddings()
         track_quality = track.quality_score()
         track_qualities.append(track_quality)
-        match: MatchResult = registry.match_result(
-            emb,
+        match: MatchResult = registry.match_track_result(
+            representative_embeddings or [emb],
             track_quality=track_quality,
             margin_scale=settings.reid_margin_scale,
         )
@@ -702,7 +738,9 @@ def _persist_tracks(
             child_id = child.id
             children_created += 1
             child_cache[child_id] = child
-            registry.upsert(child_id, emb)
+            merged = registry.upsert(child_id, emb)
+            child.embedding = merged.tolist()
+            child.embedding_bank = registry.get_bank(child_id)
             identity_confidence = max(
                 settings.reid_new_child_base_confidence,
                 settings.reid_new_child_base_confidence + 0.30 * track_quality,
@@ -712,6 +750,7 @@ def _persist_tracks(
             child = child_cache.get(child_id)
             if child is not None:
                 child.embedding = merged.tolist()
+                child.embedding_bank = registry.get_bank(child_id)
             identity_confidence = match.confidence
 
         child = child_cache.get(child_id)
@@ -719,6 +758,24 @@ def _persist_tracks(
         track_labels[track.local_id] = child_code
         track_identity_confidence[track.local_id] = float(min(1.0, identity_confidence))
         assignment_confidences.append(track_identity_confidence[track.local_id])
+        reid_debug.append(
+            {
+                "track_local_id": track.local_id,
+                "assigned_child_id": child_id,
+                "assigned_child_code": child_code,
+                "is_new_child": match.is_new_child,
+                "track_quality": round(track_quality, 4),
+                "similarity": round(match.similarity, 4),
+                "effective_threshold": round(match.effective_threshold, 4),
+                "bank_score": round(match.bank_score, 4),
+                "prototype_score": round(match.prototype_score, 4),
+                "margin": round(match.margin, 4),
+                "identity_confidence": round(track_identity_confidence[track.local_id], 4),
+                "sample_count": len(track.samples),
+                "temporal_span_sec": round(track.temporal_span_sec(), 3),
+                "representative_embedding_count": len(representative_embeddings),
+            }
+        )
 
         for sample in track.samples:
             if sample.snapshot_path:
@@ -755,16 +812,21 @@ def _persist_tracks(
         track_identity_confidence,
         avg_track_quality,
         avg_identity_confidence,
+        reid_debug,
     )
 
 
-def ingest_video(
+def _ingest_video_internal(
     db: Session,
     video_path: str | Path,
     capture_date: date | None = None,
     detector_backend: str | None = None,
     frame_stride: int | None = None,
     output_video: bool = False,
+    registry: ReIDRegistry | None = None,
+    child_cache: dict[int, Child] | None = None,
+    recompute_scores: bool = True,
+    auto_commit: bool = True,
 ) -> IngestResult:
     source_path = _resolve_video_path(video_path)
     use_date = capture_date or datetime.now().date()
@@ -807,12 +869,13 @@ def ingest_video(
         track_identity_confidence,
         avg_track_quality,
         avg_identity_confidence,
-    ) = _persist_tracks(db, tracks, video.id)
+        reid_debug,
+    ) = _persist_tracks(db, tracks, video.id, registry=registry, child_cache=child_cache)
 
-    scores_updated = recompute_scores_for_date(db, use_date)
+    scores_updated = recompute_scores_for_date(db, use_date) if recompute_scores else 0
     highlight_results: list[dict[str, Any]] = []
     highlight_errors: list[dict[str, str]] = []
-    if settings.auto_generate_highlights:
+    if settings.auto_generate_highlights and recompute_scores:
         child_codes = sorted(set(track_labels.values()))
         for child_code in child_codes:
             try:
@@ -838,7 +901,8 @@ def ingest_video(
             track_labels=track_labels,
             track_identity_confidence=track_identity_confidence,
         )
-    db.commit()
+    if auto_commit:
+        db.commit()
 
     return IngestResult(
         video_id=video.id,
@@ -854,4 +918,103 @@ def ingest_video(
         highlights_generated=len(highlight_results),
         highlight_results=highlight_results,
         highlight_errors=highlight_errors,
+        reid_debug=reid_debug,
+    )
+
+
+def ingest_video(
+    db: Session,
+    video_path: str | Path,
+    capture_date: date | None = None,
+    detector_backend: str | None = None,
+    frame_stride: int | None = None,
+    output_video: bool = False,
+) -> IngestResult:
+    return _ingest_video_internal(
+        db=db,
+        video_path=video_path,
+        capture_date=capture_date,
+        detector_backend=detector_backend,
+        frame_stride=frame_stride,
+        output_video=output_video,
+        recompute_scores=True,
+        auto_commit=True,
+    )
+
+
+def ingest_videos(
+    db: Session,
+    video_paths: list[str | Path],
+    capture_date: date | None = None,
+    detector_backend: str | None = None,
+    frame_stride: int | None = None,
+    output_video: bool = False,
+) -> IngestBatchResult:
+    if not video_paths:
+        raise ValueError("No video paths provided")
+
+    use_date = capture_date or datetime.now().date()
+    registry, child_cache = _build_reid_state(db)
+    results: list[IngestResult] = []
+
+    for video_path in video_paths:
+        result = _ingest_video_internal(
+            db=db,
+            video_path=video_path,
+            capture_date=use_date,
+            detector_backend=detector_backend,
+            frame_stride=frame_stride,
+            output_video=output_video,
+            registry=registry,
+            child_cache=child_cache,
+            recompute_scores=False,
+            auto_commit=False,
+        )
+        results.append(result)
+
+    scores_updated = recompute_scores_for_date(db, use_date)
+    highlight_results_total = 0
+    highlight_errors: list[dict[str, str]] = []
+
+    if settings.auto_generate_highlights:
+        child_codes = [
+            code
+            for (code,) in (
+                db.query(Child.code)
+                .join(Observation, Observation.child_id == Child.id)
+                .join(Video, Observation.video_id == Video.id)
+                .filter(Video.capture_date == use_date)
+                .distinct()
+                .order_by(Child.code.asc())
+                .all()
+            )
+        ]
+        for child_code in child_codes:
+            try:
+                highlight = upsert_highlight_for_child_code(
+                    db=db,
+                    child_code=child_code,
+                    score_date=use_date,
+                    duration_sec=settings.highlight_duration_sec,
+                    with_overlay=settings.highlight_with_overlay,
+                )
+                highlight_results_total += 1
+            except (FileNotFoundError, RuntimeError, ValueError) as exc:
+                highlight_errors.append({"child_code": child_code, "error": str(exc)})
+
+    for result in results:
+        result.scores_updated = scores_updated
+        result.highlight_results = []
+        result.highlight_errors = []
+
+    db.commit()
+    return IngestBatchResult(
+        capture_date=use_date,
+        video_count=len(results),
+        children_created=sum(item.children_created for item in results),
+        observations=sum(item.observations for item in results),
+        scores_updated=scores_updated,
+        highlights_generated=highlight_results_total,
+        highlight_errors=highlight_errors,
+        results=results,
     )

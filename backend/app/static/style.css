@@ -116,14 +116,27 @@ body {
 }
 
 .field input,
+.field textarea,
 .field select {
-  height: 40px;
   border: 1px solid var(--line);
   border-radius: 10px;
-  padding: 0 10px;
   font-size: 0.95rem;
   color: var(--ink);
   background: #fff;
+}
+
+.field input,
+.field select {
+  height: 40px;
+  padding: 0 10px;
+}
+
+.field textarea {
+  min-height: 108px;
+  padding: 10px;
+  resize: vertical;
+  font-family: inherit;
+  line-height: 1.5;
 }
 
 .field-checkbox {
@@ -210,11 +223,89 @@ body {
   text-decoration: none;
 }
 
+.status-details {
+  margin-top: 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.7);
+}
+
+.status-details summary {
+  cursor: pointer;
+  padding: 10px 12px;
+  color: var(--ink-soft);
+  font-size: 0.9rem;
+}
+
+.status-details pre {
+  margin: 0;
+  padding: 0 12px 12px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 0.82rem;
+  color: var(--ink-soft);
+}
+
 .head-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+}
+
+.inline-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 88px;
+  min-height: 34px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: #fff;
+  color: var(--ink-soft);
+  font-size: 0.86rem;
+  font-weight: 700;
+}
+
+.pill-running {
+  color: #0f766e;
+  border-color: rgba(15, 118, 110, 0.22);
+  background: rgba(108, 229, 207, 0.14);
+}
+
+.pill-error {
+  color: #b42350;
+  border-color: rgba(180, 35, 80, 0.2);
+  background: rgba(255, 110, 168, 0.1);
+}
+
+.result-section {
+  margin-top: 14px;
+}
+
+.section-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.section-heading h3 {
+  margin: 0;
+}
+
+.section-note {
+  color: var(--ink-soft);
+  font-size: 0.84rem;
 }
 
 .chip-wrap {
@@ -231,6 +322,23 @@ body {
   padding: 6px 10px;
   font-size: 0.86rem;
   color: var(--ink-soft);
+}
+
+.chip-button {
+  cursor: pointer;
+  font: inherit;
+}
+
+.chip-link {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+}
+
+.chip-active {
+  border-color: var(--blue);
+  color: var(--blue);
+  box-shadow: 0 6px 16px rgba(95, 156, 255, 0.18);
 }
 
 .radar-panel {
@@ -304,6 +412,12 @@ body {
   margin-top: 10px;
 }
 
+.summary-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
 .method-span {
   grid-column: 1 / -1;
 }
@@ -359,6 +473,19 @@ body {
   border-radius: 10px;
   padding: 14px;
   text-align: center;
+}
+
+.preview-stack {
+  margin-top: 12px;
+}
+
+.result-preview {
+  width: 100%;
+  max-height: 420px;
+  display: block;
+  background: #000;
+  border: 1px solid var(--line);
+  border-radius: 14px;
 }
 
 .line-shell {
@@ -420,7 +547,8 @@ body {
   }
 
   .method-grid,
-  .evidence-grid {
+  .evidence-grid,
+  .summary-grid {
     grid-template-columns: 1fr;
   }
 }

@@ -14,6 +14,7 @@ class Child(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     code: Mapped[str] = mapped_column(String(32), unique=True, nullable=False, index=True)
     embedding: Mapped[list[float] | None] = mapped_column(JSON, nullable=True)
+    embedding_bank: Mapped[list[list[float]] | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
 
     observations: Mapped[list["Observation"]] = relationship(back_populates="child")

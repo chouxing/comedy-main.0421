@@ -5,8 +5,12 @@ from typing import Iterable
 import cv2
 import numpy as np
 
+from ..config import settings
+
 BBox = tuple[int, int, int, int]
-FEATURE_DIM = 276
+HANDCRAFT_FEATURE_DIM = 276
+DEEP_FEATURE_DIM = 512
+FEATURE_DIM = HANDCRAFT_FEATURE_DIM + DEEP_FEATURE_DIM
 
 
 @dataclass
@@ -23,6 +27,9 @@ class MatchResult:
     margin: float
     confidence: float
     is_new_child: bool
+    effective_threshold: float = 0.0
+    bank_score: float = 0.0
+    prototype_score: float = 0.0
 
 
 @dataclass
@@ -79,6 +86,23 @@ class TrackState:
         confidence_component = min(1.0, max(0.0, self.mean_confidence()))
         span_component = min(1.0, self.temporal_span_sec() / 8.0)
         return float(0.45 * sample_component + 0.35 * confidence_component + 0.20 * span_component)
+
+    def representative_embeddings(self, max_samples: int = 6) -> list[np.ndarray]:
+        if not self.feature_bank:
+            return []
+        if len(self.feature_bank) <= max_samples:
+            return [feature.astype(np.float32) for feature in self.feature_bank]
+
+        indices = np.linspace(0, len(self.feature_bank) - 1, num=max_samples, dtype=int)
+        representatives: list[np.ndarray] = []
+        for idx in indices.tolist():
+            feature = self.feature_bank[idx].astype(np.float32)
+            if any(cosine_similarity(existing, feature) >= 0.995 for existing in representatives):
+                continue
+            representatives.append(feature)
+        if not representatives:
+            representatives.append(self.embedding())
+        return representatives
 
 
 def clamp_bbox(bbox: BBox, width: int, height: int) -> BBox:
@@ -239,6 +263,60 @@ def _hsv_hist(img: np.ndarray, bins_h: int, bins_s: int) -> np.ndarray:
     return cv2.normalize(hist, hist).flatten().astype(np.float32)
 
 
+class _DeepReIDExtractor:
+    def __init__(self) -> None:
+        self.available = False
+        self.device = "cpu"
+        self.model = None
+        self.transforms = None
+        try:
+            import torch
+            from torchvision.models import ResNet18_Weights, resnet18
+        except Exception:
+            return
+
+        try:
+            weights = ResNet18_Weights.DEFAULT
+            model = resnet18(weights=weights)
+            model.fc = torch.nn.Identity()
+            model.eval()
+            device = "cuda:0" if torch.cuda.is_available() and settings.yolo_device != "cpu" else "cpu"
+            model.to(device)
+            self.model = model
+            self.transforms = weights.transforms()
+            self.device = device
+            self.available = True
+        except Exception:
+            self.available = False
+            self.model = None
+            self.transforms = None
+
+    def extract(self, crop: np.ndarray) -> np.ndarray:
+        if not self.available or self.model is None or self.transforms is None or crop.size == 0:
+            return np.zeros(DEEP_FEATURE_DIM, dtype=np.float32)
+
+        try:
+            import torch
+            from PIL import Image
+
+            rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+            pil_img = Image.fromarray(rgb)
+            tensor = self.transforms(pil_img).unsqueeze(0).to(self.device)
+            with torch.no_grad():
+                embedding = self.model(tensor).detach().cpu().numpy().reshape(-1).astype(np.float32)
+            norm = np.linalg.norm(embedding)
+            if norm < 1e-8:
+                return np.zeros(DEEP_FEATURE_DIM, dtype=np.float32)
+            return (embedding / norm).astype(np.float32)
+        except Exception:
+            return np.zeros(DEEP_FEATURE_DIM, dtype=np.float32)
+
+
+@lru_cache(maxsize=1)
+def _deep_reid_extractor() -> _DeepReIDExtractor:
+    return _DeepReIDExtractor()
+
+
 def extract_appearance_feature(frame: np.ndarray, bbox: BBox) -> np.ndarray:
     h, w = frame.shape[:2]
     x1, y1, x2, y2 = clamp_bbox(bbox, w, h)
@@ -273,8 +351,15 @@ def extract_appearance_feature(frame: np.ndarray, bbox: BBox) -> np.ndarray:
         face_hist = np.zeros(64, dtype=np.float32)
         face_present = 0.0
 
-    geometry = np.array([aspect, area_ratio, center_x, face_present], dtype=np.float32)
-    feat = np.concatenate([cloth_hist, body_hist, face_hist, geometry]).astype(np.float32)
+    # Keep feature dimensionality stable, but zero out cross-video unstable geometry.
+    geometry = np.array([aspect, 0.0, 0.0, face_present], dtype=np.float32)
+    handcraft_feat = np.concatenate([cloth_hist, body_hist, face_hist, geometry]).astype(np.float32)
+    handcraft_norm = np.linalg.norm(handcraft_feat)
+    if handcraft_norm >= 1e-8:
+        handcraft_feat = handcraft_feat / handcraft_norm
+
+    deep_feat = _deep_reid_extractor().extract(crop)
+    feat = np.concatenate([handcraft_feat, deep_feat]).astype(np.float32)
     norm = np.linalg.norm(feat)
     if norm < 1e-8:
         return feat
@@ -322,41 +407,98 @@ class ReIDRegistry:
     def __init__(self, threshold: float = 0.88):
         self.threshold = threshold
         self._embeddings: dict[int, np.ndarray] = {}
+        self._embedding_banks: dict[int, list[np.ndarray]] = {}
 
-    def load(self, rows: Iterable[tuple[int, list[float] | None]]) -> None:
-        for child_id, emb in rows:
-            if not emb:
+    def _normalize(self, vec: np.ndarray) -> np.ndarray | None:
+        norm = np.linalg.norm(vec)
+        if norm < 1e-8:
+            return None
+        return vec / norm
+
+    def load(self, rows: Iterable[tuple[int, list[float] | None, list[list[float]] | None]]) -> None:
+        for child_id, emb, emb_bank in rows:
+            bank: list[np.ndarray] = []
+            for item in emb_bank or []:
+                vec = self._normalize(np.array(item, dtype=np.float32))
+                if vec is not None:
+                    bank.append(vec.astype(np.float32))
+            if not bank and emb:
+                vec = self._normalize(np.array(emb, dtype=np.float32))
+                if vec is not None:
+                    bank.append(vec.astype(np.float32))
+            if not bank:
                 continue
-            vec = np.array(emb, dtype=np.float32)
-            norm = np.linalg.norm(vec)
-            if norm < 1e-8:
-                continue
-            self._embeddings[child_id] = vec / norm
+            self._embedding_banks[child_id] = bank
+            merged = self._normalize(np.mean(bank, axis=0))
+            self._embeddings[child_id] = (merged if merged is not None else bank[-1]).astype(np.float32)
 
     def match_result(self, embedding: np.ndarray, track_quality: float, margin_scale: float = 0.12) -> MatchResult:
+        return self.match_track_result([embedding], track_quality=track_quality, margin_scale=margin_scale)
+
+    def match_track_result(
+        self,
+        embeddings: list[np.ndarray],
+        track_quality: float,
+        margin_scale: float = 0.12,
+    ) -> MatchResult:
         best_id: int | None = None
         best_score = -1.0
         second_best = -1.0
+        best_bank_score = 0.0
+        best_prototype_score = 0.0
 
-        for child_id, vec in self._embeddings.items():
-            score = cosine_similarity(vec, embedding)
+        normalized_embeddings = [self._normalize(embedding) for embedding in embeddings]
+        normalized_embeddings = [embedding.astype(np.float32) for embedding in normalized_embeddings if embedding is not None]
+        if not normalized_embeddings:
+            normalized_embeddings = [np.zeros(FEATURE_DIM, dtype=np.float32)]
+
+        for child_id, bank in self._embedding_banks.items():
+            pair_scores = [
+                cosine_similarity(bank_vec, track_vec)
+                for bank_vec in bank
+                for track_vec in normalized_embeddings
+            ]
+            if not pair_scores:
+                continue
+            pair_scores.sort(reverse=True)
+            bank_score = float(np.mean(pair_scores[: min(3, len(pair_scores))]))
+            prototype = self._embeddings.get(child_id)
+            prototype_scores = (
+                [cosine_similarity(prototype, track_vec) for track_vec in normalized_embeddings]
+                if prototype is not None
+                else [bank_score]
+            )
+            prototype_score = float(np.mean(prototype_scores))
+            blend = min(0.45, max(0.0, settings.reid_prototype_blend))
+            score = (1.0 - blend) * bank_score + blend * prototype_score
             if score > best_score:
                 second_best = best_score
                 best_score = score
                 best_id = child_id
+                best_bank_score = bank_score
+                best_prototype_score = prototype_score
             elif score > second_best:
                 second_best = score
 
-        if best_id is None or best_score < self.threshold:
+        quality_bonus = min(max(0.0, track_quality), 1.0) * settings.reid_quality_threshold_bonus
+        effective_threshold = max(0.68, self.threshold - quality_bonus)
+
+        if best_id is None or best_score < effective_threshold:
             return MatchResult(
                 child_id=None,
                 similarity=max(0.0, best_score),
                 margin=max(0.0, best_score - second_best),
                 confidence=0.0,
                 is_new_child=True,
+                effective_threshold=float(effective_threshold),
+                bank_score=float(best_bank_score),
+                prototype_score=float(best_prototype_score),
             )
 
-        normalized_similarity = min(1.0, max(0.0, (best_score - self.threshold) / max(1e-6, 1.0 - self.threshold)))
+        normalized_similarity = min(
+            1.0,
+            max(0.0, (best_score - effective_threshold) / max(1e-6, 1.0 - effective_threshold)),
+        )
         margin = max(0.0, best_score - max(0.0, second_best))
         normalized_margin = min(1.0, margin / max(1e-6, margin_scale))
         confidence = float(0.60 * normalized_similarity + 0.20 * normalized_margin + 0.20 * track_quality)
@@ -366,19 +508,37 @@ class ReIDRegistry:
             margin=float(margin),
             confidence=confidence,
             is_new_child=False,
+            effective_threshold=float(effective_threshold),
+            bank_score=float(best_bank_score),
+            prototype_score=float(best_prototype_score),
         )
 
     def match(self, embedding: np.ndarray) -> int | None:
         return self.match_result(embedding, track_quality=0.5).child_id
 
-    def upsert(self, child_id: int, embedding: np.ndarray, momentum: float = 0.25) -> np.ndarray:
-        old = self._embeddings.get(child_id)
-        if old is None:
-            self._embeddings[child_id] = embedding
-            return embedding
-        merged = (1.0 - momentum) * old + momentum * embedding
-        norm = np.linalg.norm(merged)
-        if norm > 1e-8:
-            merged = merged / norm
-        self._embeddings[child_id] = merged
-        return merged
+    def get_bank(self, child_id: int) -> list[list[float]]:
+        return [vec.tolist() for vec in self._embedding_banks.get(child_id, [])]
+
+    def upsert(self, child_id: int, embedding: np.ndarray, bank_size: int = 8, dedupe_threshold: float = 0.985) -> np.ndarray:
+        normalized = self._normalize(embedding)
+        if normalized is None:
+            return self._embeddings.get(child_id, embedding)
+        bank = list(self._embedding_banks.get(child_id, []))
+        if not bank:
+            bank = [normalized.astype(np.float32)]
+        else:
+            best_existing = max((cosine_similarity(vec, normalized) for vec in bank), default=0.0)
+            if best_existing < dedupe_threshold:
+                bank.append(normalized.astype(np.float32))
+            else:
+                replace_idx = max(range(len(bank)), key=lambda idx: cosine_similarity(bank[idx], normalized))
+                bank[replace_idx] = ((bank[replace_idx] + normalized) / 2.0).astype(np.float32)
+        if len(bank) > bank_size:
+            bank = bank[-bank_size:]
+        merged = np.mean(bank, axis=0)
+        merged_norm = self._normalize(merged)
+        if merged_norm is None:
+            merged_norm = normalized
+        self._embedding_banks[child_id] = [vec.astype(np.float32) for vec in bank]
+        self._embeddings[child_id] = merged_norm.astype(np.float32)
+        return merged_norm.astype(np.float32)

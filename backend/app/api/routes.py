@@ -8,8 +8,10 @@ from ..db import get_db
 from ..models import Child, DailyScore, Observation, Video
 from ..schemas import (
     ChildSummary,
+    ReconcileChildrenOut,
     ClassAverageOut,
     DailyScoreOut,
+    IngestBatchResponse,
     HighlightBatchOut,
     HighlightClipOut,
     HighlightGenerateAllRequest,
@@ -26,7 +28,8 @@ from ..services.highlight import (
     get_highlight_for_child_and_date,
     list_highlights_for_date,
 )
-from ..services.video_ingest import ingest_video
+from ..services.reconcile import reconcile_children
+from ..services.video_ingest import ingest_video, ingest_videos
 
 router = APIRouter(prefix="/api", tags=["kids-vision"])
 
@@ -108,12 +111,29 @@ def line_qr(request: Request) -> Response:
     return Response(content=buffer.getvalue(), media_type="image/png")
 
 
-@router.post("/ingest", response_model=IngestResponse)
-def ingest(req: IngestRequest, db: Session = Depends(get_db)) -> IngestResponse:
+@router.post("/ingest", response_model=IngestResponse | IngestBatchResponse)
+def ingest(req: IngestRequest, db: Session = Depends(get_db)) -> IngestResponse | IngestBatchResponse:
     try:
-        result = ingest_video(
+        video_paths = [path.strip() for path in req.video_paths if path.strip()]
+        if req.video_path and req.video_path.strip():
+            video_paths.append(req.video_path.strip())
+        if not video_paths:
+            raise ValueError("Provide at least one video_path or video_paths item")
+
+        if len(video_paths) == 1:
+            result = ingest_video(
+                db,
+                video_paths[0],
+                capture_date=req.capture_date,
+                detector_backend=req.detector_backend,
+                frame_stride=req.frame_stride,
+                output_video=req.output_video,
+            )
+            return IngestResponse(**result.to_dict())
+
+        result = ingest_videos(
             db,
-            req.video_path,
+            video_paths,
             capture_date=req.capture_date,
             detector_backend=req.detector_backend,
             frame_stride=req.frame_stride,
@@ -122,7 +142,7 @@ def ingest(req: IngestRequest, db: Session = Depends(get_db)) -> IngestResponse:
     except (FileNotFoundError, RuntimeError, ValueError) as exc:
         db.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return IngestResponse(**result.to_dict())
+    return IngestBatchResponse(**result.to_dict())
 
 
 @router.post("/highlights/generate", response_model=HighlightOut)
@@ -179,6 +199,12 @@ def get_child_highlight(
 def list_children(db: Session = Depends(get_db)) -> list[ChildSummary]:
     rows = db.query(Child).order_by(Child.id.asc()).all()
     return rows
+
+
+@router.post("/children/reconcile", response_model=ReconcileChildrenOut)
+def reconcile_child_ids(db: Session = Depends(get_db)) -> ReconcileChildrenOut:
+    result = reconcile_children(db=db)
+    return ReconcileChildrenOut(**result.to_dict())
 
 
 @router.get("/scores/class-average", response_model=ClassAverageOut)
